@@ -4,28 +4,37 @@
 # (one code point - or two: the second from a little table of its own)
 import html.entities, sys
 ents = sorted((k[:-1], v) for k, v in html.entities.html5.items() if k.endswith(";"))
-names = b""
+# (names, NUL-separated, in chunks of 256 - no string literal past ~2K: C99
+# compilers only have to take 4095 characters, MSVC ~16K)
+CHUNK = 256
+chunks = []
 offs, cps, seconds = [], [], []
-for name, value in ents:
-    offs.append(len(names))
-    names += name.encode() + b"\0"
+for i, (name, value) in enumerate(ents):
+    if i % CHUNK == 0: chunks.append(b"")
+    offs.append(len(chunks[-1]))
+    chunks[-1] += name.encode() + b"\0"
     cp = ord(value[0])
     if len(value) == 2:
         if ord(value[1]) not in seconds: seconds.append(ord(value[1]))
         cp |= (seconds.index(ord(value[1])) + 1) << 21
     assert len(value) <= 2
     cps.append(cp)
-assert len(names) < 65536 and len(seconds) < 2047
+assert max(len(c) for c in chunks) < 4000 and len(seconds) < 2047
 out = []
-out.append("#define PX__ENTITIES %d\n" % len(ents))
-out.append("static const char px__ent_names[] =")
-line = '    "'
-for name, _ in ents:
-    piece = name + "\\0"
-    if len(line) + len(piece) > 100:
-        out.append(line + '"'); line = '    "'
-    line += piece
-out.append(line + '";')
+out.append("#define PX__ENTITIES %d" % len(ents))
+out.append("#define PX__ENTITY_CHUNK %d" % CHUNK)
+for k, c in enumerate(chunks):
+    out.append("static const char px__ent_names%d[] =" % k)
+    line = '    "'
+    for name in c.decode().split("\0")[:-1]:
+        piece = name + "\\0"
+        if len(line) + len(piece) > 100:
+            out.append(line + '"'); line = '    "'
+        line += piece
+    out.append(line + '";')
+out.append("static const char *const px__ent_names[%d] = {" % len(chunks))
+out.append("    " + ", ".join("px__ent_names%d" % k for k in range(len(chunks))))
+out.append("};")
 def table(ctype, name, values, per, fmt):
     out.append("static const %s %s[%d] = {" % (ctype, name, len(values)))
     for i in range(0, len(values), per):

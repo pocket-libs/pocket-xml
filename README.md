@@ -5,8 +5,9 @@
 <p align="center">
     <b>Small, fast & portable<br>XML & HTML reading & writing, in a single C header</b>
     <br><br>
-    <img src="https://img.shields.io/badge/license-MIT-blue.svg?style=for-the-badge">
+    <img src="https://img.shields.io/github/license/pocket-libs/pocket-xml?style=for-the-badge">
     <img src="https://img.shields.io/badge/language-C-6489E2.svg?style=for-the-badge" alt="Language"/>
+    <a href="https://github.com/pocket-libs/pocket-xml/actions/workflows/ci.yml" style="text-decoration: none; display: inline-block;"><img src="https://img.shields.io/github/actions/workflow/status/pocket-libs/pocket-xml/ci.yml?branch=main&label=tests&style=for-the-badge" alt="Tests"/></a>
 </p>
 
 ---
@@ -21,6 +22,7 @@
 * [What's in it?](#whats-in-it)
 * [How fast is it?](#how-fast-is-it)
 * [Testing](#testing)
+* [Limitations](#limitations)
 * [License](#license)
 
 <!--te-->
@@ -119,10 +121,53 @@ Against Nim's `xmlparser` & `htmlparser` (`-d:danger`), on an x86-64 Mac:
 
 ### Testing
 
-`make test`: what's well-formed and what's not, HTML's rules, the API, writing - and hundreds of thousands of documents, broken at random, read in every mode (under the address & undefined-behaviour sanitizers), and written & read back to the very same tree. `tools/gen_xml.py` makes random documents: each read just as Nim's `xmlparser` reads it.
+```sh
+make test               # everything below
+                        #   api:  what's well-formed & what's not, HTML's rules, the API, writing (ASan + UBSan)
+                        #   cxx:  the same, built as C++
+                        #   fuzz: documents broken at random, read in every mode (ASan + UBSan) - & what's
+                        #         read, written & read back: the very same tree (ROUNDS=...)
+make bench FILES="..."  # reading & writing speed (.html files: read as HTML)
+make tables             # the header's HTML5 entity table, generated again
+```
+
+Every push is tested on Linux (amd64 & arm64, GCC & Clang), macOS (arm64 & Intel), Windows (MinGW, and MSVC on amd64 & arm64) and 32-bit Linux. `tools/gen_xml.py` makes random documents, to check against other implementations: every one of them is read just as Nim's `xmlparser` reads it.
+
+### Limitations
+
+- The whole document is read into memory: there's no streaming (SAX-style) reader
+- Documents are read-only: to change one, write a new one (`px_write_node` takes any part of a tree)
+- Namespaces aren't resolved: prefixes are just part of the names (`ns:tag`, `xmlns:ns`)
+- DTDs aren't processed: a `<!DOCTYPE>` is kept as it is, entities it declares aren't expanded (and aren't known, in `PX_STRICT`), and default attributes aren't added
+- UTF-8 only: the `encoding` in `<?xml ...?>` is ignored, and invalid bytes are kept as they are
+- HTML: the tree is built with a simplified version of the HTML5 rules - the ends HTML implies, void elements, raw text - but no `<html>`, `<head>` or `<body>` that aren't there, no "adoption agency" for misnested formatting tags, no foster parenting in tables
+- Up to 65,535 attributes per element
+- No XPath or CSS selectors
+
+> [!IMPORTANT]
+> For anything else, have a look at the [open issues](https://github.com/pocket-libs/pocket-xml/issues) - or open a new one!
+
+---
 
 ### License
 
 MIT License
-
 Copyright (c) 2026 Yanis Zafirópulos
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.

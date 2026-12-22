@@ -131,7 +131,7 @@ int main(void) {
         CHECK(px_entity("#x1F600", 7, 0, out) == 4 && memcmp(out, "\xF0\x9F\x98\x80", 4) == 0);
         CHECK(px_entity("#xD800", 6, 0, out) == 0 && px_entity("#xD800", 6, 1, out) == 3);
         for (int i = 0; i < PX__ENTITIES; i++) {
-            const char *name = px__ent_names + px__ent_off[i];
+            const char *name = px__ent_names[i / PX__ENTITY_CHUNK] + px__ent_off[i];
             size_t n = px_entity(name, strlen(name), 1, out);
             if (n == 0) { printf("entity %s: %zu bytes\n", name, n); failures++; }
         }

@@ -1,8 +1,12 @@
-build/
-tools/__pycache__/
-
 # macOS
 .DS_Store
 
 # IDEs
 .vscode/
+
+# build output
+build/
+*.dSYM
+
+# python
+__pycache__/

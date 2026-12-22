@@ -1,4 +1,5 @@
 /* tests/bench.c <file>...: how fast PocketXML reads (.html: as HTML) & writes them */
+#define _POSIX_C_SOURCE 199309L
 #define PX_IMPLEMENTATION
 #include "../pocketxml.h"
 #include <stdio.h>
