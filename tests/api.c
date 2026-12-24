@@ -1,9 +1,19 @@
 /* tests/api.c: what's well-formed & what's not, HTML, the API, writing */
-#define PX_IMPLEMENTATION
-#include "../pocketxml.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
+
+/* (an allocator that fails, when told to) */
+static long allowed = -1;
+static int allow(void) { if (allowed < 0) return 1; if (!allowed) return 0; allowed--; return 1; }
+static void *test_malloc(size_t n) { return allow() ? malloc(n) : NULL; }
+static void *test_realloc(void *p, size_t n) { return allow() ? realloc(p, n) : NULL; }
+#define PX_MALLOC(n)     test_malloc(n)
+#define PX_REALLOC(p, n) test_realloc(p, n)
+#define PX_FREE(p)       free(p)
+#define PX_IMPLEMENTATION
+#include "../pocketxml.h"
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { printf("%s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -36,12 +46,14 @@ int main(void) {
     const char *good[] = {
         "<a/>", "<a></a>", " <?xml version='1.0'?>\n<!DOCTYPE a [<!ENTITY x 'y'>]>\n<!-- c -->\n<a/>\n<!-- d -->",
         "<a b='1' c=\"2\"/>", "<a>&lt;&gt;&amp;&quot;&apos;&#65;&#x41;</a>", "<a><![CDATA[<&>]]></a>",
-        "<ns:a xmlns:ns='u'><ns:b/></ns:a>", "\xEF\xBB\xBF<a/>", "<a>x<?pi y?>z</a>", "<a  b = '1' />"
+        "<ns:a xmlns:ns='u'><ns:b/></ns:a>", "\xEF\xBB\xBF<a/>", "<a>x<?pi y?>z</a>", "<a  b = '1' />",
+        "<!DOCTYPE a [<!-- it's ]> \" --><?p it's ]> ?><!ENTITY x \"]>\">]><a/>", "<a b='1'\n\tc='2'\n/>"
     };
     const char *bad[] = {
         "", "text", "<a>", "</a>", "<a></b>", "<a/><b/>", "<a/>x", "<a b=1/>", "<a b/>", "<a b='1' b='2'/>",
         "<a>&nbsp;</a>", "<a>&bogus;</a>", "<a>&#0;</a>", "<a>a & b</a>", "<a>a < b</a>", "<a b='<'/>",
-        "<a><!-- x</a>", "<a><![CDATA[x</a>", "<a/><!DOCTYPE a>", "<1a/>", "<a b='1'c='2'", "<a><b></a></b>"
+        "<a><!-- x</a>", "<a><![CDATA[x</a>", "<a/><!DOCTYPE a>", "<1a/>", "<a b='1'c='2'", "<a><b></a></b>",
+        "<a b='1'c='2'/>", "<!DOCTYPE a [<!-- x ]><a/>"
     };
     for (size_t i = 0; i < sizeof good / sizeof *good; i++) {
         if (!ok(good[i], PX_STRICT)) { printf("should be well-formed: %s\n", good[i]); failures++; }
@@ -115,6 +127,83 @@ int main(void) {
         CHECK(is(px_writer_finish(&w, NULL),
                  "<?xml version=\"1.0\"?><r q=\"&quot;&apos;&lt;&amp;&gt;\">a&lt;b&amp;c&gt;d\"e'<![CDATA[<raw>]]><e/></r>"));
         CHECK(is(px_escape("<a href=\"x\">'&'</a>", (size_t)-1, 1, NULL), "&lt;a href=&quot;x&quot;&gt;&apos;&amp;&apos;&lt;/a&gt;"));
+    }
+    /* line breaks & tabs: the same, once they're read back */
+    CHECK(is(again("<a b=\"x&#10;y&#9;z&#13;\">p&#13;q\nr\ts</a>", PX_STRICT, 0, 0), "<a b=\"x&#10;y&#9;z&#13;\">p&#13;q\nr\ts</a>"));
+    CHECK(is(again("<p title='a\nb'>c</p>", PX_HTML, 0, PX_W_HTML), "<p title=\"a\nb\">c</p>"));
+    CHECK(is(px_escape("a\r\n\tb", (size_t)-1, 1, NULL), "a\r\n\tb"));
+    /* what would end a CDATA, a comment or a <?...?> before its time: it doesn't */
+    {
+        px_writer w;
+        px_writer_init(&w, 0, 0);
+        px_begin(&w, "a", 1);
+        px_cdata(&w, "x]]><b/>]]>", (size_t)-1);
+        px_comment(&w, "x--><b/>", (size_t)-1);
+        px_pi(&w, "p", 1, "x?><b/>", (size_t)-1);
+        px_end(&w);
+        char *s = px_writer_finish(&w, NULL);
+        CHECK(s && strcmp(s, "<a><![CDATA[x]]]]><![CDATA[><b/>]]]]><![CDATA[>]]><!--x-- ><b/>--><?p x? ><b/>?></a>") == 0);
+        px_doc *d = px_parse(s, (size_t)-1, PX_STRICT, NULL);
+        CHECK(d && px_element(px_element(px_root(d), "a", 1), NULL, 0) == NULL);
+        px_free(d);
+        free(s);
+    }
+    /* no memory, at each & every point: NULL, & nothing left behind */
+    {
+        const char *s = "<a b='1'><c d='&lt;'>x<e/></c>\n<f>&nGt;</f></a>";
+        int i, read = 0, written = 0;
+        for (i = 0; i < 100 && !read; i++) {
+            allowed = i;
+            px_doc *d = px_parse(s, (size_t)-1, PX_HTML, NULL);
+            allowed = -1;
+            read = d != NULL;
+            px_free(d);
+        }
+        CHECK(read && i > 3);
+        px_doc *d = px_parse(s, (size_t)-1, PX_HTML, NULL);
+        for (i = 0; i < 100 && !written; i++) {
+            px_writer w;
+            allowed = i;
+            px_writer_init(&w, 2, 0);
+            px_write_node(&w, px_root(d));
+            char *o = px_writer_finish(&w, NULL);
+            allowed = -1;
+            written = o != NULL;
+            free(o);
+        }
+        CHECK(written && i > 2);
+        px_writer w;
+        px_writer_init(&w, 0, 0);
+        px_write_node(&w, NULL);
+        CHECK(is(px_writer_finish(&w, NULL), ""));
+        px_free(d);
+    }
+    /* lots of attributes: as many as there can be, all of them different - in no time */
+    {
+        size_t cap = 70000 * 12 + 100, n;
+        char *s = (char *)malloc(cap);
+        px_error e;
+        clock_t start = clock();
+        for (int count = 65534; count <= 65536; count++) {
+            n = (size_t)snprintf(s, cap, "<a");
+            for (int i = 0; i < count; i++) n += (size_t)snprintf(s + n, cap - n, " a%d=''", i);
+            snprintf(s + n, cap - n, "/>");
+            px_doc *d = px_parse(s, (size_t)-1, PX_STRICT, &e);
+            if (count > 65535) CHECK(!d && strcmp(e.msg, "too many attributes") == 0);
+            else CHECK(d && px_attribute_count(px_element(px_root(d), NULL, 0)) == (size_t)count);
+            px_free(d);
+        }
+        n = (size_t)snprintf(s, cap, "<a");
+        for (int i = 0; i < 100; i++) n += (size_t)snprintf(s + n, cap - n, " a%d=''", i % 70);
+        snprintf(s + n, cap - n, "/>");
+        CHECK(!px_parse(s, (size_t)-1, PX_STRICT, &e) && strcmp(e.msg, "duplicate attribute") == 0 && strncmp(s + e.offset, "a0=", 3) == 0 && e.offset > 100);
+        /* ...& lots of <?s that never end */
+        for (n = 0; n < 200000; n++) memcpy(s + n * 4, "<?x>", 4);
+        px_doc *d = px_parse(s, n * 4, PX_LENIENT, NULL);
+        CHECK(d && px_len(px_root(d)) == n);
+        px_free(d);
+        free(s);
+        CHECK((double)(clock() - start) / CLOCKS_PER_SEC < 20);
     }
     /* trimming, line breaks */
     {
