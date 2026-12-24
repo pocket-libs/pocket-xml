@@ -160,6 +160,8 @@ PX_API void  px_begin(px_writer *w, const char *name, size_t len);
 PX_API void  px_attribute(px_writer *w, const char *name, size_t nlen, const char *value, size_t vlen);
 PX_API void  px_text(px_writer *w, const char *s, size_t len);
 PX_API void  px_end(px_writer *w);
+/* (what would end them too early - ]]>, --> or ?> - is taken care of: a CDATA is
+ * split in two; in the other ones, there's a space before the >) */
 PX_API void  px_cdata(px_writer *w, const char *s, size_t len);
 PX_API void  px_comment(px_writer *w, const char *s, size_t len);
 PX_API void  px_pi(px_writer *w, const char *target, size_t tlen, const char *data, size_t dlen);
@@ -175,7 +177,7 @@ PX_API void  px_writer_reset(px_writer *w);
 /* s, escaped: & < > - & with quotes, " ' too (malloc'ed: free() it) */
 PX_API char *px_escape(const char *s, size_t len, int quotes, size_t *outlen);
 /* an entity's name (as in &name;, without & & ;) or number (#38, #x26):
- * what it stands for, as UTF-8, in out (5 bytes at least) - 0: unknown */
+ * what it stands for, as UTF-8, in out (8 bytes at least) - 0: unknown */
 PX_API size_t px_entity(const char *name, size_t len, int html, char *out);
 
 #ifdef __cplusplus
@@ -995,6 +997,7 @@ typedef struct px__parser {
     px__open   *stack;
     size_t      depth, scap;
     int         hadRoot;
+    int         noPiEnd;    /* (there's no ?> further on: looked for already)  */
     px_error   *err;
     int         failed;
     void       *spilled;
@@ -1378,6 +1381,12 @@ static char *px__bang(px__parser *P, char *p) {
             char c = *e;
             if (quote) { if (c == quote) quote = 0; }
             else if (c == '"' || c == '\'') quote = c;
+            else if (c == '<' && bracket > 0 && ((end - e >= 4 && memcmp(e, "<!--", 4) == 0) || (end - e >= 2 && e[1] == '?'))) {
+                /* (a comment, or a <?...?>: whatever's in it doesn't count) */
+                char *z = e[1] == '!' ? px__find(P, e + 4, "-->", 3) : px__find(P, e + 2, "?>", 2);
+                e = z ? z + (e[1] == '!' ? 3 : 2) : end;
+                continue;
+            }
             else if (c == '[') bracket++;
             else if (c == ']') bracket--;
             else if (c == '>' && bracket <= 0) break;
@@ -1414,7 +1423,8 @@ static char *px__pi(px__parser *P, char *p) {
     if (n == 0 || !PX__START(p[0])) {
         if (!P->lenient) { px__fail(P, p - 2, "bad processing instruction"); return NULL; }
     }
-    char *s = px__skip(P, p + n), *e = px__find(P, s, "?>", 2), *after;
+    char *s = px__skip(P, p + n), *e = P->noPiEnd ? NULL : px__find(P, s, "?>", 2), *after;
+    P->noPiEnd = !e;
     if (e) after = e + 2;
     else {
         if (!P->lenient) { px__fail(P, p - 2, "unterminated processing instruction"); return NULL; }
@@ -1516,6 +1526,29 @@ static char *px__raw_text(px__parser *P, char *p, const char *name, size_t n, in
 }
 
 /* <name attributes...> (p: after "<") */
+/* attributes: by name (& then, by where they are) */
+static int px__by_name(const void *a, const void *b) {
+    const px_node *x = *(const px_node *const *)a, *y = *(const px_node *const *)b;
+    int c;
+    if (x->nlen != y->nlen) return x->nlen < y->nlen ? -1 : 1;
+    c = memcmp(x->name, y->name, x->nlen);
+    return c ? c : x < y ? -1 : x > y;
+}
+/* is any of them there twice? Sorted: a lot of them, one by one, would take forever */
+static int px__twice(px__parser *P, uint32_t first, uint32_t count) {
+    const px_node **all = (const px_node **)PX_MALLOC(count * sizeof *all), *found = NULL;
+    if (!all) { px__fail(P, P->p, "out of memory"); return 1; }
+    for (uint32_t i = 0; i < count; i++) all[i] = &P->nodes[first + i];
+    qsort((void *)all, count, sizeof *all, px__by_name);
+    for (uint32_t i = 1; i < count; i++)
+        if (all[i]->nlen == all[i - 1]->nlen && memcmp(all[i]->name, all[i - 1]->name, all[i]->nlen) == 0 && (!found || all[i] < found)) found = all[i];
+    if (found) px__fail(P, found->name, "duplicate attribute");
+    PX_FREE((void *)all);
+    return found != NULL;
+}
+
+#define PX__FEW_ATTRIBUTES 32
+
 static char *px__start_tag(px__parser *P, char *p) {
     char *end = P->end;
     size_t n = px__name(P, p);
@@ -1535,13 +1568,14 @@ static char *px__start_tag(px__parser *P, char *p) {
     P->nodes[idx].name = name;
     P->nodes[idx].nlen = (uint32_t)n;
     uint32_t attrs = 0, lastAttr = PX__NONE;
-    int selfClosing = 0;
+    int selfClosing = 0, spaced = 1;
     for (;;) {
         char c = p < end ? *p : 0;
         if (PX__SPACE(c)) {
             /* (whitespace: written over - the NUL of whatever ends there) */
             *p++ = 0;
             p = px__skip(P, p);
+            spaced = 1;
             continue;
         }
         if (c == '>') { *p++ = 0; break; }
@@ -1552,6 +1586,8 @@ static char *px__start_tag(px__parser *P, char *p) {
         }
         if (c == '/' && P->lenient) { *p++ = 0; continue; }
         /* an attribute */
+        if (!spaced && !P->lenient) { px__fail(P, p, "whitespace expected between attributes"); return NULL; }
+        spaced = 0;
         char *an = p;
         if (P->html) {
             while (p < end && !PX__SPACE(*p) && *p != '/' && *p != '>' && *p != '=') p++;
@@ -1621,8 +1657,9 @@ static char *px__start_tag(px__parser *P, char *p) {
             P->nodes[a].name = an; P->nodes[a].nlen = (uint32_t)anl;
             P->nodes[a].value = value; P->nodes[a].vlen = (uint32_t)vlen;
             attrs++; lastAttr = a;
-            /* (the same name twice: not well-formed) */
-            if (!P->lenient) {
+            if (attrs > 0xFFFF) { px__fail(P, name, "too many attributes"); return NULL; }
+            /* (the same name twice: not well-formed - more than a few: all at once, below) */
+            if (!P->lenient && attrs <= PX__FEW_ATTRIBUTES) {
                 for (uint32_t k = idx + 1; k < a; k++)
                     if (P->nodes[k].nlen == anl && memcmp(P->nodes[k].name, an, anl) == 0) {
                         px__fail(P, an, "duplicate attribute");
@@ -1631,7 +1668,7 @@ static char *px__start_tag(px__parser *P, char *p) {
             }
         }
     }
-    if (attrs > 0xFFFF) { px__fail(P, name, "too many attributes"); return NULL; }
+    if (!P->lenient && attrs > PX__FEW_ATTRIBUTES && px__twice(P, idx + 1, attrs)) return NULL;
     if (lastAttr != PX__NONE) P->nodes[lastAttr].last = 1;
     P->nodes[idx].attrs = (uint16_t)attrs;
     /* (the name's NUL: unless the name ran right into the tag's end, it's on
@@ -1839,8 +1876,12 @@ PX__INLINE void px__putc(px_writer *w, char c) {
     if (px__room(w, 1)) w->buf[w->len++] = c;
 }
 
-/* (escaped: & < > - & ", in attribute values; 8 bytes at a time) */
-static void px__escaped(px_writer *w, const char *s, size_t n, int quotes) {
+/* (escaped: & < > - & " ', with PX__QUOTES; 8 bytes at a time. Line breaks &
+ * tabs: reading would change them - a \r, anywhere: PX__RETURNS; all of them,
+ * in an XML attribute: PX__BREAKS) */
+enum { PX__QUOTES = 1, PX__RETURNS = 2, PX__BREAKS = 4 };
+static void px__escaped(px_writer *w, const char *s, size_t n, int what) {
+    int quotes = what & PX__QUOTES, returns = what & PX__RETURNS, breaks = what & PX__BREAKS;
     size_t i = 0, from = 0;
     while (i < n) {
         if (n - i >= 8) {
@@ -1848,6 +1889,8 @@ static void px__escaped(px_writer *w, const char *s, size_t n, int quotes) {
             memcpy(&v, s + i, 8);
             uint64_t m = px__has(v, '&') | px__has(v, '<') | px__has(v, '>');
             if (quotes) m |= px__has(v, '"') | px__has(v, '\'');
+            if (returns) m |= px__has(v, '\r');
+            if (breaks) m |= px__has(v, '\n') | px__has(v, '\t');
             if (!m) { i += 8; continue; }
         }
         const char *rep = NULL;
@@ -1857,6 +1900,9 @@ static void px__escaped(px_writer *w, const char *s, size_t n, int quotes) {
             case '>': rep = "&gt;"; break;
             case '"': if (quotes) rep = "&quot;"; break;
             case '\'': if (quotes) rep = "&apos;"; break;
+            case '\r': if (returns) rep = "&#13;"; break;
+            case '\n': if (breaks) rep = "&#10;"; break;
+            case '\t': if (breaks) rep = "&#9;"; break;
         }
         if (rep) {
             px__put(w, s + from, i - from);
@@ -1946,7 +1992,7 @@ PX_DEF void px_attribute(px_writer *w, const char *name, size_t nlen, const char
     px__putc(w, ' ');
     px__put(w, name, nlen);
     px__put(w, "=\"", 2);
-    px__escaped(w, value, vlen, 1);
+    px__escaped(w, value, vlen, PX__QUOTES | PX__RETURNS | (w->flags & PX_W_HTML ? 0 : PX__BREAKS));
     px__putc(w, '"');
 }
 
@@ -1956,7 +2002,7 @@ PX_DEF void px_text(px_writer *w, const char *s, size_t len) {
     /* (text: whatever's in this element, from now on, stays as it is) */
     if (w->depth) w->stack[w->depth - 1].inline_ = 1;
     if (w->depth && w->stack[w->depth - 1].raw) px__put(w, s, len);
-    else px__escaped(w, s, len, 0);
+    else px__escaped(w, s, len, PX__RETURNS);
 }
 
 PX_DEF void px_end(px_writer *w) {
@@ -1983,12 +2029,25 @@ PX_DEF void px_end(px_writer *w) {
     w->depth--;
 }
 
+/* (s - but `end`, in there, would be the end of it: something else, instead) */
+static void px__without(px_writer *w, const char *s, size_t len, const char *end, size_t n, const char *instead) {
+    size_t i, from = 0;
+    for (i = 0; i + n <= len; i++) {
+        if (s[i] != end[0] || memcmp(s + i, end, n) != 0) continue;
+        px__put(w, s + from, i - from);
+        px__put(w, instead, strlen(instead));
+        i += n - 1;
+        from = i + 1;
+    }
+    px__put(w, s + from, len - from);
+}
+
 PX_DEF void px_cdata(px_writer *w, const char *s, size_t len) {
     if (len == (size_t)-1) len = strlen(s);
     px__content(w);
     if (w->depth) w->stack[w->depth - 1].inline_ = 1;
     px__put(w, "<![CDATA[", 9);
-    px__put(w, s, len);
+    px__without(w, s, len, "]]>", 3, "]]]]><![CDATA[>");
     px__put(w, "]]>", 3);
 }
 
@@ -1997,7 +2056,7 @@ PX_DEF void px_comment(px_writer *w, const char *s, size_t len) {
     px__content(w);
     px__newline(w, w->depth);
     px__put(w, "<!--", 4);
-    px__put(w, s, len);
+    px__without(w, s, len, "-->", 3, "-- >");
     px__put(w, "-->", 3);
 }
 
@@ -2008,7 +2067,7 @@ PX_DEF void px_pi(px_writer *w, const char *target, size_t tlen, const char *dat
     px__newline(w, w->depth);
     px__put(w, "<?", 2);
     px__put(w, target, tlen);
-    if (dlen) { px__putc(w, ' '); px__put(w, data, dlen); }
+    if (dlen) { px__putc(w, ' '); px__without(w, data, dlen, "?>", 2, "? >"); }
     px__put(w, "?>", 2);
 }
 
@@ -2036,6 +2095,7 @@ PX_DEF void px_write_node(px_writer *w, const px_node *n) {
     /* (no recursion: the tree is flat - where each open element ends, kept) */
     const px_node *ends[PX_MAX_DEPTH + 2];
     size_t depth = 0;
+    if (!n) return;
     const px_node *stop = n + n->span;
     const px_node *c = n;
     while (c < stop) {
@@ -2047,6 +2107,7 @@ PX_DEF void px_write_node(px_writer *w, const px_node *n) {
                 continue;
             case PX_ELEMENT: {
                 px_begin(w, c->name, c->nlen);
+                if (w->failed) return;
                 for (const px_node *a = px_attributes(c); a; a = px_next(a)) px_attribute(w, a->name, a->nlen, a->value, a->vlen);
                 /* (pretty: an element with text in it - written as it is) */
                 if (w->indent) {
@@ -2096,7 +2157,7 @@ PX_DEF char *px_escape(const char *s, size_t len, int quotes, size_t *outlen) {
     px_writer w;
     if (len == (size_t)-1) len = strlen(s);
     px_writer_init(&w, 0, 0);
-    px__escaped(&w, s, len, quotes);
+    px__escaped(&w, s, len, quotes ? PX__QUOTES : 0);
     return px_writer_finish(&w, outlen);
 }
 
